@@ -63,10 +63,26 @@ pub fn find_node(configured: &str) -> Option<PathBuf> {
         let mut v = vec![PathBuf::from("/opt/homebrew/bin/node"), PathBuf::from("/usr/local/bin/node")];
         if let Some(home) = &home {
             v.push(home.join(".volta/bin/node"));
+            v.extend(nvm_nodes(&home.join(".nvm")));
+        }
+        if let Some(dir) = std::env::var_os("NVM_DIR") {
+            v.extend(nvm_nodes(Path::new(&dir)));
         }
         v
     };
     from_path.chain(fallbacks).find(|p| p.is_file())
+}
+
+fn nvm_nodes(nvm_dir: &Path) -> Vec<PathBuf> {
+    let parse = |name: &str| -> Option<Vec<u64>> { name.strip_prefix('v')?.split('.').map(|n| n.parse().ok()).collect() };
+    let mut found: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(nvm_dir.join("versions").join("node"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Some((parse(entry.file_name().to_str()?)?, entry.path().join("bin").join("node"))))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 fn tail(path: &Path, lines: usize) -> Vec<String> {
@@ -220,6 +236,9 @@ impl Relay {
                         inner.retry_at = None;
                     }
                     Err(e) => {
+                        if inner.error.as_deref() != Some(e.as_str()) {
+                            self.note(&e);
+                        }
                         inner.failures += 1;
                         inner.error = Some(e);
                         inner.retry_at = Some(Instant::now() + backoff(inner.failures));
@@ -240,5 +259,20 @@ mod tests {
         assert_eq!(backoff(0), Duration::from_secs(1));
         assert_eq!(backoff(3), Duration::from_secs(8));
         assert_eq!(backoff(10), MAX_BACKOFF);
+    }
+
+    #[test]
+    fn nvm_nodes_lists_newest_first() {
+        let dir = std::env::temp_dir().join(format!("handler-nvm-{}", std::process::id()));
+        for v in ["v18.20.4", "v24.2.0", "v24.14.1", "system"] {
+            std::fs::create_dir_all(dir.join("versions/node").join(v).join("bin")).unwrap();
+        }
+        let names: Vec<String> = nvm_nodes(&dir)
+            .iter()
+            .map(|p| p.parent().unwrap().parent().unwrap().file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, ["v24.14.1", "v24.2.0", "v18.20.4"]);
+        assert!(nvm_nodes(Path::new("/nonexistent")).is_empty());
     }
 }
